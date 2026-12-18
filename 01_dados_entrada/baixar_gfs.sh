@@ -1,244 +1,204 @@
 #!/usr/bin/env bash
-set -Eeuo pipefail
-
+# baixar_gfs.sh: download do GFS/FNL para o ungrib.exe do WPS
+# (condicoes iniciais e de contorno do WRF-ARW).
+#
+# Uso:
+#   ANO=2022 MES=11 DIA=25 CICLO=00 HORA_FINAL_FCST=216 ORIGEM=ncei_gfs05 bash baixar_gfs.sh
+#   DRY_RUN=1 SKIP_HEAD=1 bash baixar_gfs.sh     # apenas lista as URLs
+#
+# Todas as opcoes sao lidas de variaveis de ambiente (ver README.md).
 # by: Vinicius Jose Dias
+
+set -Eeuo pipefail
 
 # ==================== CONFIGURACOES ====================
 ANO="${ANO:-2025}"
 MES="${MES:-12}"
 DIA="${DIA:-08}"
-CICLO="${CICLO:-00}"          # 00, 06, 12, 18
+CICLO="${CICLO:-00}"                            # 00, 06, 12, 18
 
-# Janela de horas a partir de base_dt (CICLO) para montar a grade temporal
-HORA_INICIAL_FCST="${HORA_INICIAL_FCST:-0}"     # em horas
-HORA_FINAL_FCST="${HORA_FINAL_FCST:-96}"        # em horas
-PASSO_FCST="${PASSO_FCST:-6}"                   # em horas (6 h p/ LBC do WRF)
+# Janela em horas a partir do ciclo
+HORA_INICIAL_FCST="${HORA_INICIAL_FCST:-0}"
+HORA_FINAL_FCST="${HORA_FINAL_FCST:-96}"
+PASSO_FCST="${PASSO_FCST:-6}"                   # 6 h para as LBC do WRF
 
-# Base padrao de saida: $HOME/arquivos/Build_WRF/DATA[/NAME]
+# Saida: $HOME/arquivos/Build_WRF/DATA[/NAME]/AAAAMMDD_CCZ_RESOL
 DIR_BASE="${DIR_BASE:-${HOME}/arquivos/Build_WRF/DATA${NAME:+/${NAME}}}"
 
-# ORIGEM: auto | nomads | ncei_gfs05 | rda_fnl   (alias: fnl == rda_fnl)
+# ORIGEM: auto | nomads | ncei_gfs05 | rda_fnl (alias: fnl)
 ORIGEM="${ORIGEM:-auto}"
 
-# Checagem de cabecalho (HEAD) antes de baixar:
-#   0 = checa HEAD (seguro), 1 = pula HEAD (mais rapido)
-SKIP_HEAD="${SKIP_HEAD:-0}"
-
-# Paralelismo (HEAD e download)
+SKIP_HEAD="${SKIP_HEAD:-0}"                     # 1 = nao checa disponibilidade (HEAD)
+DRY_RUN="${DRY_RUN:-0}"                         # 1 = lista as URLs e nao baixa
 HEAD_THREADS="${HEAD_THREADS:-8}"
 THREADS="${THREADS:-4}"
 
-# NCEI: alem do 000 (analise), tambem tentar 003 e 006? (NCEI_PLUS="003,006")
+# NCEI: prazos extras alem da analise 000 (ex.: NCEI_PLUS="003,006")
 NCEI_PLUS="${NCEI_PLUS:-}"
 
-# URL base para FNL no GDEX (ds083.2)
 FNL_GDEX_BASE="${FNL_GDEX_BASE:-https://osdf-director.osg-htc.org/ncar/gdex/d083002/grib2}"
 # =======================================================
 
+NOMADS_BASE="https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod"
+NCEI_BASE="https://www.ncei.noaa.gov/data/global-forecast-system/access/grid-004-0.5-degree/analysis"
 DATA_URL="${ANO}${MES}${DIA}"
-base_dt="${ANO}-${MES}-${DIA} ${CICLO}:00:00"
+BASE_DT="${ANO}-${MES}-${DIA} ${CICLO}:00:00"
 
-# ---- helpers ----
-tem_cmd(){ command -v "$1" >/dev/null 2>&1; }
-url_ok(){ curl -fsI --retry 2 --retry-delay 2 "$1" >/dev/null; }
+# ---------------------- funcoes ------------------------
+erro() { local cod=$1; shift; echo "ERRO: $*" >&2; exit "$cod"; }
+aviso() { echo "AVISO: $*" >&2; }
+tem_cmd() { command -v "$1" >/dev/null 2>&1; }
+uso() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; }
 
-# Datas em epoch
-dt_target=$(date -u -d "$base_dt" +%s || echo 0)
-now_utc=$(date -u +%s)
-age_sec=$(( now_utc - dt_target ))
-nine_days=$((9*24*3600))
-
-# normaliza alias
-[[ "$ORIGEM" == "fnl" ]] && ORIGEM="rda_fnl"
-
-# Se auto: recente -> NOMADS; mais antigo -> NCEI GFS 0.5 (e, se falhar, cai pro FNL/GDEX)
-if [[ "$ORIGEM" == "auto" ]]; then
-  if (( dt_target>0 && age_sec >= 0 && age_sec < nine_days )); then
-    ORIGEM="nomads"
-  else
-    ORIGEM="ncei_gfs05"
-  fi
-fi
-
-# Resolve RESOL (apenas para nome da pasta)
-case "$ORIGEM" in
-  nomads)     RESOL="0p25" ;;
-  ncei_gfs05) RESOL="0p50" ;;
-  rda_fnl)    RESOL="1p00" ;;
-  *) echo "Origem invalida: $ORIGEM"; exit 2 ;;
-esac
-
-DIR_SAIDA="${DIR_BASE}/${DATA_URL}_${CICLO}Z_${RESOL}"
-mkdir -p "$DIR_SAIDA"
-
-echo "================================================="
-echo "Downloader GFS/FNL"
-echo "Data: ${DIA}/${MES}/${ANO}  Ciclo: ${CICLO}Z"
-echo "Origem: ${ORIGEM^^}"
-echo "Destino: ${DIR_SAIDA}"
-echo "================================================="
-
-tmp_urls="$(mktemp)"
-tmp_ok="$(mktemp)"
-trap 'rm -f "$tmp_urls" "$tmp_ok"' EXIT
-: > "$tmp_urls"
-
-# ================ NOMADS: GFS 0.25° =================
-if [[ "$ORIGEM" == "nomads" ]]; then
-  BASE="https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod/gfs.${DATA_URL}/${CICLO}/atmos"
-
-  for H in $(seq "$HORA_INICIAL_FCST" "$PASSO_FCST" "$HORA_FINAL_FCST"); do
-    printf "%s/gfs.t%sz.pgrb2.0p25.f%03d\n" "$BASE" "$CICLO" "$H" >> "$tmp_urls"
+validar_parametros() {
+  local v
+  for v in HORA_INICIAL_FCST HORA_FINAL_FCST PASSO_FCST THREADS HEAD_THREADS; do
+    [[ "${!v}" =~ ^[0-9]+$ ]] || erro 2 "$v deve ser inteiro nao negativo (recebido: ${!v})"
+    printf -v "$v" '%d' "$((10#${!v}))"         # evita leitura octal de valores como 08
   done
+  (( PASSO_FCST > 0 )) || erro 2 "PASSO_FCST deve ser maior que zero"
+  (( HORA_INICIAL_FCST <= HORA_FINAL_FCST )) || erro 2 "HORA_INICIAL_FCST maior que HORA_FINAL_FCST"
+  case "$CICLO" in 00|06|12|18) ;; *) erro 2 "CICLO deve ser 00, 06, 12 ou 18 (recebido: $CICLO)" ;; esac
+  T0=$(date -u -d "$BASE_DT" +%s 2>/dev/null) || erro 2 "data base invalida: $BASE_DT"
+  tem_cmd curl || erro 2 "curl nao encontrado"
+  tem_cmd aria2c || tem_cmd wget || erro 2 "aria2c ou wget necessario para o download"
+}
 
-  echo "Verificando disponibilidade no NOMADS (${HORA_INICIAL_FCST}-${HORA_FINAL_FCST}h passo ${PASSO_FCST}h)..."
-  : > "$tmp_ok"
-  if [[ "$SKIP_HEAD" == "1" ]]; then
-    cp "$tmp_urls" "$tmp_ok"
-  else
-    if tem_cmd xargs; then
-      set +e
-      < "$tmp_urls" xargs -P "$HEAD_THREADS" -r -n1 sh -c '
-        u="$1"
-        curl -fsI --retry 2 --retry-delay 1 "$u" >/dev/null && echo "$u"
-      ' _ > "$tmp_ok"
-      set -e
-    else
-      while IFS= read -r u; do url_ok "$u" && echo "$u" >> "$tmp_ok"; done < "$tmp_urls"
-    fi
+resolver_origem() {
+  [[ "$ORIGEM" == "fnl" ]] && ORIGEM="rda_fnl"
+  if [[ "$ORIGEM" == "auto" ]]; then
+    local idade=$(( $(date -u +%s) - T0 ))
+    if (( idade >= 0 && idade < 9*24*3600 )); then ORIGEM="nomads"; else ORIGEM="ncei_gfs05"; fi
   fi
+  case "$ORIGEM" in nomads|ncei_gfs05|rda_fnl) ;; *) erro 2 "origem invalida: $ORIGEM" ;; esac
+}
 
-  total=$(wc -l < "$tmp_urls" || echo 0)
-  ok=$(wc -l < "$tmp_ok" || echo 0)
-  echo "URLs previstas: $total | Disponiveis: $ok"
-  [[ -s "$tmp_ok" ]] || { echo "Nada disponivel no NOMADS para essa data/ciclo."; exit 1; }
-
-  echo ""
-  echo "Baixando arquivos (NOMADS GFS 0.25°)..."
-  if tem_cmd aria2c; then
-    aria2c -x8 -s8 -j"$THREADS" -c -d "$DIR_SAIDA" -i "$tmp_ok"
-  else
-    if tem_cmd xargs; then
-      < "$tmp_ok" xargs -n1 -P"$THREADS" -I{} wget -c --show-progress -P "$DIR_SAIDA" {}
-    else
-      while IFS= read -r u; do wget -c --show-progress -P "$DIR_SAIDA" "$u"; done < "$tmp_ok"
-    fi
+# Analises historicas (NCEI e FNL) existem apenas a cada 6 h
+horas_historicas() {
+  local ini=$HORA_INICIAL_FCST passo=$PASSO_FCST
+  if (( passo % 6 != 0 )); then
+    aviso "PASSO_FCST=$passo nao e multiplo de 6; usando 6 h para analises historicas"
+    passo=6
   fi
+  if (( ini % 6 != 0 )); then
+    ini=$(( (ini / 6 + 1) * 6 ))
+    aviso "HORA_INICIAL_FCST arredondada para ${ini} h (multiplo de 6)"
+  fi
+  (( ini <= HORA_FINAL_FCST )) && seq "$ini" "$passo" "$HORA_FINAL_FCST"
+  return 0
+}
 
-# ================ NCEI: GFS 0.5° (analysis) =================
-elif [[ "$ORIGEM" == "ncei_gfs05" ]]; then
-  steps=$(( HORA_FINAL_FCST / 6 ))
-  t0=$(date -u -d "$base_dt" +%s) || { echo "Data base invalida: $base_dt"; exit 2; }
+gerar_urls_nomads() {
+  local h base="${NOMADS_BASE}/gfs.${DATA_URL}/${CICLO}/atmos"
+  for h in $(seq "$HORA_INICIAL_FCST" "$PASSO_FCST" "$HORA_FINAL_FCST"); do
+    printf '%s/gfs.t%sz.pgrb2.0p25.f%03d\n' "$base" "$CICLO" "$h"
+  done
+}
 
-  IFS=',' read -r -a plus_arr <<< "${NCEI_PLUS}"
-
-  for ((k=0; k<=steps; k++)); do
-    tk=$(( t0 + k*6*3600 ))
-    YMD=$(date -u -d "@$tk" +%Y%m%d)
-    YM=${YMD:0:6}
-    HH=$(date -u -d "@$tk" +%H)
-    echo "https://www.ncei.noaa.gov/data/global-forecast-system/access/grid-004-0.5-degree/analysis/${YM}/${YMD}/gfs_4_${YMD}_${HH}00_000.grb2" >> "$tmp_urls"
-    for off in "${plus_arr[@]}"; do
-      [[ -n "${off:-}" ]] && echo "https://www.ncei.noaa.gov/data/global-forecast-system/access/grid-004-0.5-degree/analysis/${YM}/${YMD}/gfs_4_${YMD}_${HH}00_${off}.grb2" >> "$tmp_urls"
+gerar_urls_ncei() {
+  local h tk ymd hh off
+  local -a prazos=(000)
+  if [[ -n "$NCEI_PLUS" ]]; then
+    local -a extras
+    IFS=',' read -r -a extras <<< "$NCEI_PLUS"
+    prazos+=("${extras[@]}")
+  fi
+  for h in $(horas_historicas); do
+    tk=$(( T0 + h * 3600 ))
+    ymd=$(date -u -d "@$tk" +%Y%m%d)
+    hh=$(date -u -d "@$tk" +%H)
+    for off in "${prazos[@]}"; do
+      printf '%s/%s/%s/gfs_4_%s_%s00_%s.grb2\n' "$NCEI_BASE" "${ymd:0:6}" "$ymd" "$ymd" "$hh" "$off"
     done
   done
+}
 
-  echo "Verificando disponibilidade no NCEI (analises 0.5°)..."
-  : > "$tmp_ok"
-  if [[ "$SKIP_HEAD" == "1" ]]; then
-    cp "$tmp_urls" "$tmp_ok"
-  else
-    if tem_cmd xargs; then
-      set +e
-      < "$tmp_urls" xargs -P "$HEAD_THREADS" -r -n1 sh -c '
-        u="$1"
-        curl -fsI --retry 2 --retry-delay 1 "$u" >/dev/null && echo "$u"
-      ' _ > "$tmp_ok"
-      set -e
-    else
-      while IFS= read -r u; do url_ok "$u" && echo "$u" >> "$tmp_ok"; done < "$tmp_urls"
-    fi
-  fi
-
-  total=$(wc -l < "$tmp_urls" || echo 0)
-  ok=$(wc -l < "$tmp_ok" || echo 0)
-  echo "URLs previstas: $total | Disponiveis: $ok"
-
-  if [[ ! -s "$tmp_ok" ]]; then
-    echo "NCEI nao possui dados para essa janela. Trocando para FNL (GDEX / ds083.2)..."
-    ORIGEM="rda_fnl"
-  else
-    echo ""
-    echo "Baixando arquivos (NCEI GFS 0.5°)..."
-    if tem_cmd aria2c; then
-      aria2c -x8 -s8 -j"$THREADS" -c -d "$DIR_SAIDA" -i "$tmp_ok"
-    else
-      if tem_cmd xargs; then
-        < "$tmp_ok" xargs -n1 -P"$THREADS" -I{} wget -c --show-progress -P "$DIR_SAIDA" {}
-      else
-        while IFS= read -r u; do wget -c --show-progress -P "$DIR_SAIDA" "$u"; done < "$tmp_ok"
-      fi
-    fi
-  fi
-fi
-
-# ================ FNL: GDEX / ds083.2 (1.0°) =================
-if [[ "$ORIGEM" == "rda_fnl" ]]; then
-  # Aqui usamos a mesma ideia do script csh da GDEX, mas gerando datas a partir de base_dt.
-  steps=$(( HORA_FINAL_FCST / 6 ))
-  t0=$(date -u -d "$base_dt" +%s) || { echo "Data base invalida: $base_dt"; exit 2; }
-
-  : > "$tmp_urls"
-  for ((k=0; k<=steps; k++)); do
-    tk=$(( t0 + k*6*3600 ))
-    Y=$(date -u -d "@$tk" +%Y)
-    YM=$(date -u -d "@$tk" +%Y.%m)
-    YMD=$(date -u -d "@$tk" +%Y%m%d)
-    HH=$(date -u -d "@$tk" +%H)
-    printf "%s/%s/%s/fnl_%s_%s_00.grib2\n" \
-      "$FNL_GDEX_BASE" "$Y" "$YM" "$YMD" "$HH" >> "$tmp_urls"
+gerar_urls_fnl() {
+  local h tk
+  for h in $(horas_historicas); do
+    tk=$(( T0 + h * 3600 ))
+    printf '%s/%s/%s/fnl_%s_%s_00.grib2\n' "$FNL_GDEX_BASE" \
+      "$(date -u -d "@$tk" +%Y)" "$(date -u -d "@$tk" +%Y.%m)" \
+      "$(date -u -d "@$tk" +%Y%m%d)" "$(date -u -d "@$tk" +%H)"
   done
+}
 
-  echo "Verificando disponibilidade no GDEX (FNL 1.0° / ds083.2)..."
-  : > "$tmp_ok"
+# Mantem em $2 apenas as URLs de $1 que respondem ao HEAD
+verificar_urls() {
+  local entrada=$1 saida=$2
   if [[ "$SKIP_HEAD" == "1" ]]; then
-    cp "$tmp_urls" "$tmp_ok"
+    cp "$entrada" "$saida"
   else
-    if tem_cmd xargs; then
-      set +e
-      < "$tmp_urls" xargs -P "$HEAD_THREADS" -r -n1 sh -c '
-        u="$1"
-        curl -fsI --retry 2 --retry-delay 1 "$u" >/dev/null && echo "$u"
-      ' _ > "$tmp_ok"
-      set -e
-    else
-      while IFS= read -r u; do url_ok "$u" && echo "$u" >> "$tmp_ok"; done < "$tmp_urls"
-    fi
+    # xargs retorna 123 quando alguma URL falha, o que e esperado aqui
+    xargs -P "$HEAD_THREADS" -r -n1 sh -c \
+      'curl -fsI --retry 2 --retry-delay 1 "$1" >/dev/null && echo "$1"' _ \
+      < "$entrada" > "$saida" || true
+    sort -o "$saida" "$saida"
   fi
+  echo "URLs previstas: $(wc -l < "$entrada") | disponiveis: $(wc -l < "$saida")"
+}
 
-  total=$(wc -l < "$tmp_urls" || echo 0)
-  ok=$(wc -l < "$tmp_ok" || echo 0)
-  echo "URLs previstas: $total | Disponiveis (HTTP 200): $ok"
-
-  [[ -s "$tmp_ok" ]] || { 
-    echo "Nenhuma URL FNL GDEX respondeu OK. Verifique datas/janela ou necessidade de autenticacao.";
-    exit 3
-  }
-
-  echo ""
-  echo "Baixando arquivos (FNL GDEX / ds083.2)..."
+baixar() {
+  local lista=$1 destino=$2
+  mkdir -p "$destino"
   if tem_cmd aria2c; then
-    aria2c -x8 -s8 -j"$THREADS" -c -d "$DIR_SAIDA" -i "$tmp_ok"
+    aria2c -x8 -s8 -j"$THREADS" -c -d "$destino" -i "$lista"
   else
-    if tem_cmd xargs; then
-      < "$tmp_ok" xargs -n1 -P"$THREADS" -I{} wget -c --show-progress -P "$DIR_SAIDA" {}
-    else
-      while IFS= read -r u; do wget -c --show-progress -P "$DIR_SAIDA" "$u"; done < "$tmp_ok"
-      fi
+    xargs -n1 -P "$THREADS" wget -c --show-progress -P "$destino" < "$lista"
   fi
-fi
+}
 
-echo ""
-echo "================================================="
-echo "Concluido! Arquivos em: $DIR_SAIDA"
-echo "================================================="
+# Gera, verifica e baixa uma origem; retorna 1 se nada estiver disponivel
+processar() {
+  local origem=$1 rotulo resol
+  case "$origem" in
+    nomads)     rotulo="NOMADS, GFS 0,25 graus";           resol="0p25"; gerar_urls_nomads > "$TMP_URLS" ;;
+    ncei_gfs05) rotulo="NCEI, GFS 0,5 graus (analises)";   resol="0p50"; gerar_urls_ncei   > "$TMP_URLS" ;;
+    rda_fnl)    rotulo="GDEX, FNL 1,0 graus (ds083.2)";    resol="1p00"; gerar_urls_fnl    > "$TMP_URLS" ;;
+  esac
+  DIR_SAIDA="${DIR_BASE}/${DATA_URL}_${CICLO}Z_${resol}"
+
+  echo "Verificando disponibilidade: ${rotulo}"
+  verificar_urls "$TMP_URLS" "$TMP_OK"
+  [[ -s "$TMP_OK" ]] || return 1
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    cat "$TMP_OK"
+    return 0
+  fi
+  echo "Baixando (${rotulo}) em ${DIR_SAIDA}"
+  baixar "$TMP_OK" "$DIR_SAIDA"
+}
+
+main() {
+  if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then uso; exit 0; fi
+  validar_parametros
+  resolver_origem
+
+  echo "================================================="
+  echo "Downloader GFS/FNL"
+  echo "Data: ${DIA}/${MES}/${ANO}  Ciclo: ${CICLO}Z"
+  echo "Janela: ${HORA_INICIAL_FCST} a ${HORA_FINAL_FCST} h, passo ${PASSO_FCST} h"
+  echo "Origem: ${ORIGEM}"
+  echo "================================================="
+
+  TMP_URLS=$(mktemp)
+  TMP_OK=$(mktemp)
+  trap 'rm -f "$TMP_URLS" "$TMP_OK"' EXIT
+
+  case "$ORIGEM" in
+    nomads)
+      processar nomads || erro 1 "nada disponivel no NOMADS para essa data e ciclo" ;;
+    ncei_gfs05)
+      if ! processar ncei_gfs05; then
+        echo "NCEI sem dados para essa janela; tentando FNL (GDEX, ds083.2)"
+        processar rda_fnl || erro 3 "nenhuma URL do FNL respondeu; verifique a janela ou a necessidade de autenticacao"
+      fi ;;
+    rda_fnl)
+      processar rda_fnl || erro 3 "nenhuma URL do FNL respondeu; verifique a janela ou a necessidade de autenticacao" ;;
+  esac
+
+  [[ "$DRY_RUN" == "1" ]] || echo "Concluido. Arquivos em: ${DIR_SAIDA}"
+}
+
+main "$@"
